@@ -30,6 +30,21 @@ fn d_voice_hotkey() -> String {
     "Ctrl+Shift+Alt+V".into()
 }
 
+fn d_video_hotkey() -> String {
+    "Ctrl+Shift+Alt+R".into()
+}
+
+fn d_video_fps() -> u32 {
+    60
+}
+
+fn deserialize_video_fps<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = u32::deserialize(deserializer)?;
+    Ok(if value == 30 { 30 } else { 60 })
+}
 macro_rules! key_default {
     ($fn_name:ident, $key:expr) => {
         fn $fn_name() -> String {
@@ -373,18 +388,31 @@ impl ShortcutsConfig {
 pub struct RecordingConfig {
     #[serde(default = "d_voice_hotkey")]
     pub voice_hotkey: String,
+    #[serde(default = "d_video_hotkey")]
+    pub video_hotkey: String,
+    #[serde(default = "d_video_fps", deserialize_with = "deserialize_video_fps")]
+    pub video_fps: u32,
     #[serde(default = "default_true")]
     pub microphone: bool,
     #[serde(default)]
     pub pc_sound: bool,
+    /// Screen video is silent unless its own audio sources are explicitly enabled.
+    #[serde(default)]
+    pub video_microphone: bool,
+    #[serde(default)]
+    pub video_pc_sound: bool,
 }
 
 impl Default for RecordingConfig {
     fn default() -> Self {
         Self {
             voice_hotkey: d_voice_hotkey(),
+            video_hotkey: d_video_hotkey(),
+            video_fps: 60,
             microphone: true,
             pc_sound: false,
+            video_microphone: false,
+            video_pc_sound: false,
         }
     }
 }
@@ -636,7 +664,7 @@ impl Config {
         }
     }
 
-    /// Resolve the configured theme into a `ThemeMode` (unknown → light).
+    /// Resolve the configured theme into a ThemeMode (unknown values use light).
     pub fn theme_mode(&self) -> crate::theme::ThemeMode {
         if self.general.theme.eq_ignore_ascii_case("dark") {
             crate::theme::ThemeMode::Dark
@@ -752,4 +780,62 @@ fn free_backup_path(path: &std::path::Path) -> PathBuf {
         .map(|n| path.with_extension(format!("toml.bad{n}")))
         .find(|p| !p.exists())
         .unwrap_or(first)
+}
+#[cfg(test)]
+mod recording_config_tests {
+    use super::RecordingConfig;
+
+    #[test]
+    fn legacy_recording_config_defaults_to_60fps_and_screen_shortcut() {
+        let config: RecordingConfig = toml::from_str(
+            "voice_hotkey = \"Ctrl+Shift+Alt+V\"\nmicrophone = true\npc_sound = false\n",
+        )
+        .expect("legacy recording settings should deserialize");
+        assert_eq!(config.video_fps, 60);
+        assert_eq!(config.video_hotkey, "Ctrl+Shift+Alt+R");
+    }
+
+    #[test]
+    fn screen_recording_fps_and_shortcut_round_trip() {
+        let mut config = RecordingConfig::default();
+        config.video_fps = 30;
+        config.video_hotkey = "Ctrl+Alt+F9".into();
+        let encoded = toml::to_string(&config).expect("serialize recording settings");
+        let decoded: RecordingConfig =
+            toml::from_str(&encoded).expect("deserialize recording settings");
+        assert_eq!(decoded.video_fps, 30);
+        assert_eq!(decoded.video_hotkey, "Ctrl+Alt+F9");
+    }
+
+    #[test]
+    fn screen_audio_requires_independent_opt_in_and_round_trips() {
+        let mut config: RecordingConfig =
+            toml::from_str("microphone = true\npc_sound = true\n").unwrap();
+        assert!(config.microphone && config.pc_sound);
+        assert!(!config.video_microphone && !config.video_pc_sound);
+        config.video_microphone = true;
+        config.video_pc_sound = true;
+        config.microphone = false;
+        let decoded: RecordingConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert!(decoded.video_microphone && decoded.video_pc_sound);
+        assert!(!decoded.microphone && decoded.pc_sound);
+    }
+
+    #[test]
+    fn unsupported_video_fps_values_normalize_to_60() {
+        for fps in [0, 24, 59, 61, 120] {
+            let input = format!("video_fps = {fps}");
+            let config: RecordingConfig = toml::from_str(&input).unwrap();
+            assert_eq!(config.video_fps, 60, "fps={fps}");
+        }
+    }
+
+    #[test]
+    fn supported_video_fps_values_are_preserved() {
+        for fps in [30, 60] {
+            let input = format!("video_fps = {fps}");
+            let config: RecordingConfig = toml::from_str(&input).unwrap();
+            assert_eq!(config.video_fps, fps);
+        }
+    }
 }

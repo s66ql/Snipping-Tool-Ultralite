@@ -16,6 +16,36 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo test --locked
+      # Produce the exact headless library test executable for a physical GPU
+      # probe without installing the app or rebuilding on the test PC.
+      - name: Prepare Windows recording probe
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $messages = cargo test --locked --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = $messages | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable -and $_.profile.test } |
+            Select-Object -Last 1 -ExpandProperty executable
+          if (-not $exe -or -not (Test-Path $exe)) { throw 'Library test executable missing' }
+          New-Item -ItemType Directory -Force target/recording-probe | Out-Null
+          Copy-Item -LiteralPath $exe target/recording-probe/recording-probe.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
+        with:
+          name: windows-recording-probe
+          path: target/recording-probe/recording-probe.exe
+          retention-days: 1
+          if-no-files-found: error
+      # Only the disposable hosted runner may create a synthetic window in CI.
+      # This diagnostic cannot verify a real user's GPU and may lack WGC.
+      - name: Isolated native recording acceptance
+        if: github.event_name == 'push' && runner.environment == 'github-hosted'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          STUL_CI_WINDOW_PROBE: "1"
+        run: cargo test --locked --lib synthetic_window_live_60fps -- --ignored --nocapture
       - run: cargo clippy --locked --all-targets
       - shell: pwsh
         run: ./scripts/Test-CurrentUserIntegration.ps1
