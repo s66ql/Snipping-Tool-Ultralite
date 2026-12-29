@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Screen recording (Windows, preview).** Record a region, a window or a full display at 30 or 60 FPS with optional microphone and PC audio, pause/resume, and capture-excluded controls. The recorder uses hardware-accelerated H.264/NV12 where supported, with fallback capture paths. Recordings are saved in `Videos\Snipping Tool UL`; stopping requests a clipboard copy without replacing newer snips. This feature is awaiting final review and real-device acceptance.
+
 - **Voice notes (Windows, preview).** Press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>V</kbd> or choose **Record voice note** in the tray menu, talk, then press it again. The note is saved as an M4A in `Videos\Snipping Tool UL` and copied to the clipboard as a file, so pasting into Slack, Teams, Discord, an email or a folder attaches it. **Settings > Windows > Voice notes** chooses the microphone, PC sound (what the computer is playing) or both, and turns the shortcut off.
 - **Tools for AI agents and scripts.** `snipping-tool-ul mcp` is a built-in MCP server with screenshot (screen, monitor, region, window or focused window), OCR, window and monitor lists, copy-any-file and voice-note tools. The command line gains `--monitor`, `--window`, `--foreground` and `--json` for `capture`, plus `ocr`, `copy`, `monitors`, `windows` and `voice-note`. See [docs/AGENT-TOOLS.md](docs/AGENT-TOOLS.md).
 - **`cargo xtask check`** formats, checks translations, lints and tests only what changed, with one line per step (`--json` for agents).
@@ -281,3 +283,9 @@
 ## 0.2.0
 
 - Frosted native home/editor, pointer-centered zoom and Catbox upload.
+## Unreleased — 60 FPS screen recording development
+
+- Added an experimental Windows video-only primary-monitor capture path with timestamped H.264 MP4 output, 30/60 FPS selection, tray/Home start-stop, global shortcut and clipboard file delivery.
+- Added frame timestamp/duration handling, faster-than-target frame dropping, final-sample duration finalization, resolution-aware bitrate, settings migration tests, and a 2 GiB start / 1 GiB stop disk-space guard.
+- Added translations for all new screen-recording strings in the 15 supported non-English catalogs; removed stale voice-note labels.
+- Not a release entry: audio muxing, region/window selection, recording bar, pause/resume, GPU conversion, preview/trim, isolated live capture, performance acceptance and GitHub checks remain outstanding.

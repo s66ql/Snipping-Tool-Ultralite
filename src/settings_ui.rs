@@ -25,6 +25,15 @@ const COLOR_CHOICES: &[(&str, Color)] = &[
     ("mauve", Color::mauve()),
 ];
 
+#[cfg(windows)]
+const TABS: [&str; 5] = [
+    n_("General"),
+    n_("Shortcuts"),
+    n_("Tools"),
+    n_("Windows"),
+    n_("Recording"),
+];
+#[cfg(not(windows))]
 const TABS: [&str; 4] = [n_("General"), n_("Shortcuts"), n_("Tools"), n_("Windows")];
 
 // Layout grid, logical pixels. Sections are cards; rows put the label on the
@@ -52,7 +61,12 @@ pub enum Action {
     ToggleEditorOnTop,
     ToggleVoiceMicrophone,
     ToggleVoicePcSound,
+    ToggleVideoMicrophone,
+    ToggleVideoPcSound,
     ToggleVoiceHotkey,
+    ToggleVideoHotkey,
+    VideoFpsPrev,
+    VideoFpsNext,
     LanguagePrev,
     LanguageNext,
     ToggleTheme,
@@ -346,7 +360,10 @@ impl Painter<'_> {
             let (cx, cy) = (r.x + r.w / 2., r.y + r.h / 2.);
             self.c
                 .round(Rect::new(cx - 5., cy - 0.75, 10., 1.5), 0., ink, 1.);
-            if matches!(action, Action::ThicknessUp | Action::LanguageNext) {
+            if matches!(
+                action,
+                Action::ThicknessUp | Action::LanguageNext | Action::VideoFpsNext
+            ) {
                 self.c
                     .round(Rect::new(cx - 0.75, cy - 5., 1.5, 10.), 0., ink, 1.);
             }
@@ -590,6 +607,7 @@ impl SettingsUi {
             0 => render_general_tab(&mut p, &self.config, autostart, self.editing_hotkey),
             1 => render_shortcuts_tab(&mut p, &self.config, self.editing_shortcut),
             2 => render_toolbar_tab(&mut p, &self.config),
+            4 => render_recording_tab(&mut p, &self.config),
             _ => {
                 crate::windows_integration::draw_cached(
                     p.c.pixmap,
@@ -598,7 +616,6 @@ impl SettingsUi {
                     Some(Point::new(self.cursor_pos.0, self.cursor_pos.1)),
                     p.c.icons,
                 );
-                render_voice_section(&mut p, &self.config);
                 if !self.integration_pending {
                     p.hit(
                         crate::windows_integration::TAKEOVER_BUTTON,
@@ -707,12 +724,41 @@ impl SettingsUi {
                 self.needs_redraw = true;
                 false
             }
+            Action::ToggleVideoMicrophone => {
+                self.config.recording.video_microphone = !self.config.recording.video_microphone;
+                self.needs_redraw = true;
+                false
+            }
+            Action::ToggleVideoPcSound => {
+                self.config.recording.video_pc_sound = !self.config.recording.video_pc_sound;
+                self.needs_redraw = true;
+                false
+            }
             Action::ToggleVoiceHotkey => {
                 let recording = &mut self.config.recording;
                 recording.voice_hotkey = if recording.voice_hotkey.is_empty() {
                     crate::config::RecordingConfig::default().voice_hotkey
                 } else {
                     String::new()
+                };
+                self.needs_redraw = true;
+                false
+            }
+            Action::ToggleVideoHotkey => {
+                let recording = &mut self.config.recording;
+                recording.video_hotkey = if recording.video_hotkey.is_empty() {
+                    crate::config::RecordingConfig::default().video_hotkey
+                } else {
+                    String::new()
+                };
+                self.needs_redraw = true;
+                false
+            }
+            Action::VideoFpsPrev | Action::VideoFpsNext => {
+                self.config.recording.video_fps = if matches!(action, Action::VideoFpsNext) {
+                    60
+                } else {
+                    30
                 };
                 self.needs_redraw = true;
                 false
@@ -945,30 +991,78 @@ fn render_general_tab(p: &mut Painter, config: &Config, autostart: bool, editing
     );
 }
 
-/// Voice notes, under the Windows integration controls (Windows only for now).
-fn render_voice_section(p: &mut Painter, config: &Config) {
+/// Independent controls for voice notes and screen recording.
+fn render_recording_tab(p: &mut Painter, config: &Config) {
     let recording = &config.recording;
-    let top = p.section(424., n_("Voice notes"), ROW_H * 3.);
-    let row = p.row(top, ROW_H, n_("Microphone"), 40.);
+    let top = p.section(105., n_("Voice note"), ROW_H * 3.);
+    let row = p.row(top, ROW_H, n_("Voice note microphone"), 40.);
     p.switch(row, recording.microphone, Action::ToggleVoiceMicrophone);
     p.divider(top + ROW_H);
-    let row = p.row(top + ROW_H, ROW_H, n_("PC sound"), 40.);
+    let row = p.row(top + ROW_H, ROW_H, n_("Voice note PC sound"), 40.);
     p.switch(row, recording.pc_sound, Action::ToggleVoicePcSound);
     p.divider(top + ROW_H * 2.);
-    let on = !recording.voice_hotkey.is_empty();
-    let row = p.row(top + ROW_H * 2., ROW_H, n_("Shortcut"), 40.);
-    p.switch(row, on, Action::ToggleVoiceHotkey);
-    let binding = if on {
+    let voice_on = !recording.voice_hotkey.is_empty();
+    let row = p.row(top + ROW_H * 2., ROW_H, n_("Voice note shortcut"), 152.);
+    p.switch(row, voice_on, Action::ToggleVoiceHotkey);
+    let voice_binding = if voice_on {
         recording.voice_hotkey.clone()
     } else {
         crate::config::RecordingConfig::default().voice_hotkey
     };
-    let rgb = if on {
-        theme::text_normal()
+    p.text_right(
+        ROW_R - 52.,
+        row.y + row.h / 2.,
+        &voice_binding,
+        12.,
+        if voice_on {
+            theme::text_normal()
+        } else {
+            theme::text_muted()
+        },
+    );
+    let top = p.section(240., n_("Screen recording"), ROW_H * 4.);
+    let row = p.row(top, ROW_H, n_("Screen recording microphone"), 40.);
+    p.switch(
+        row,
+        recording.video_microphone,
+        Action::ToggleVideoMicrophone,
+    );
+    p.divider(top + ROW_H);
+    let row = p.row(top + ROW_H, ROW_H, n_("Screen recording PC sound"), 40.);
+    p.switch(row, recording.video_pc_sound, Action::ToggleVideoPcSound);
+    p.divider(top + ROW_H * 2.);
+    let fps_row = p.row(top + ROW_H * 2., ROW_H, n_("Screen recording FPS"), 88.);
+    p.stepper_with(
+        fps_row,
+        &format!("{} FPS", recording.video_fps),
+        88.,
+        [Action::VideoFpsPrev, Action::VideoFpsNext],
+    );
+    p.divider(top + ROW_H * 3.);
+    let video_on = !recording.video_hotkey.is_empty();
+    let row = p.row(
+        top + ROW_H * 3.,
+        ROW_H,
+        n_("Screen recording shortcut"),
+        152.,
+    );
+    p.switch(row, video_on, Action::ToggleVideoHotkey);
+    let video_binding = if video_on {
+        recording.video_hotkey.clone()
     } else {
-        theme::text_muted()
+        crate::config::RecordingConfig::default().video_hotkey
     };
-    p.text_right(ROW_R - 52., row.y + row.h / 2., &binding, 12., rgb);
+    p.text_right(
+        ROW_R - 52.,
+        row.y + row.h / 2.,
+        &video_binding,
+        12.,
+        if video_on {
+            theme::text_normal()
+        } else {
+            theme::text_muted()
+        },
+    );
 }
 
 fn render_shortcuts_tab(p: &mut Painter, config: &Config, editing: Option<usize>) {
@@ -1096,6 +1190,17 @@ mod autostart_tests {
             Some(false)
         );
         assert_eq!(autostart_to_apply(Some(false), Some(true), || false), None);
+    }
+
+    #[test]
+    fn fps_controls_are_directional() {
+        let mut ui = SettingsUi::new(Config::default());
+        ui.handle_action(Action::VideoFpsNext);
+        ui.handle_action(Action::VideoFpsNext);
+        assert_eq!(ui.config.recording.video_fps, 60);
+        ui.handle_action(Action::VideoFpsPrev);
+        ui.handle_action(Action::VideoFpsPrev);
+        assert_eq!(ui.config.recording.video_fps, 30);
     }
 
     #[test]

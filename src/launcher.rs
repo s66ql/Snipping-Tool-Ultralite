@@ -39,6 +39,7 @@ pub enum Action {
     Settings,
     Quit,
     History,
+    Record,
     Upload,
     DismissUploadFeedback,
     UploadFeedbackBody,
@@ -143,6 +144,8 @@ pub struct Model {
     pub copied: bool,
     /// Shortcut that snips the previous area again, when registered.
     pub repeat_hotkey: Option<String>,
+    /// True while a screen recording is active or finalizing.
+    pub video_recording: bool,
     /// Copy finished just now: the button flashes until this moment.
     pub flash_until: Option<std::time::Instant>,
 }
@@ -167,6 +170,7 @@ impl Model {
             update: None,
             copied: false,
             repeat_hotkey: None,
+            video_recording: false,
             flash_until: None,
         }
     }
@@ -393,16 +397,34 @@ impl Model {
                 ),
             ],
             Menu::Options => [
-                (Action::History, 79.),
-                (Action::Preview, 111.),
-                (Action::AutoSave, 143.),
-                (Action::ConfirmUpload, 199.),
-                (Action::Connect, 231.),
-                (Action::Settings, 287.),
-                (Action::Quit, 323.),
+                Action::History,
+                Action::Preview,
+                Action::AutoSave,
+                Action::ConfirmUpload,
+                Action::Connect,
+                #[cfg(windows)]
+                Action::Record,
+                Action::Settings,
+                Action::Quit,
             ]
-            .iter()
-            .map(|(a, y)| Target::new(w - 350., *y, 332., 32., *a))
+            .into_iter()
+            .enumerate()
+            .map(|(i, action)| {
+                let section_gap = if i < 3 {
+                    0.
+                } else if i < 5 {
+                    21.
+                } else {
+                    42.
+                };
+                Target::new(
+                    w - 350.,
+                    76. + i as f32 * 30. + section_gap,
+                    332.,
+                    28.,
+                    action,
+                )
+            })
             .collect(),
             _ => Vec::new(),
         }
@@ -703,13 +725,18 @@ impl Model {
         if self.menu == Menu::Options {
             for (label, y) in [
                 (tr("Capture"), 60.),
-                (tr("Sharing"), 180.),
-                (tr("App"), 268.),
+                (tr("Sharing"), 169.),
+                (tr("App"), 250.),
             ] {
                 c.label(first.x + 12., y, label, 11., ui::muted());
             }
             c.round(
-                Rect::new(first.x + 10., 321., first.w - 20., 1.),
+                Rect::new(
+                    first.x + 10.,
+                    targets.last().unwrap().rect.y - 1.,
+                    first.w - 20.,
+                    1.,
+                ),
                 0.,
                 ui::muted(),
                 0.16,
@@ -761,6 +788,14 @@ impl Model {
                     self.workflow.upload_host == host,
                 ),
                 Action::History => (tr("Capture history").into(), false),
+                Action::Record => (
+                    if self.video_recording {
+                        tr("Stop screen recording").into()
+                    } else {
+                        tr("Record screen").into()
+                    },
+                    false,
+                ),
                 Action::Settings => (tr("Settings & appearance").into(), false),
                 Action::Quit => (tr("Quit Snipping Tool UL").into(), false),
                 _ => continue,
@@ -774,6 +809,7 @@ impl Model {
                 Action::AutoSave => "save",
                 Action::ConfirmUpload | Action::Connect | Action::SetHost(_) => "upload",
                 Action::History => "history",
+                Action::Record => "screen",
                 Action::Quit => "power",
                 _ => "gear",
             };
@@ -1171,4 +1207,35 @@ pub fn window_icon() -> Option<winit::window::Icon> {
 }
 pub fn logo_rgba() -> &'static [u8; 64 * 64 * 4] {
     include_bytes!("../assets/ul-icon.rgba")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn option_rows_are_disjoint_and_inside_home() {
+        let mut home = Model::new(WorkflowConfig::default(), String::new());
+        home.menu = Menu::Options;
+        let targets = home.menu_targets(WIDTH as f32);
+        assert_eq!(
+            targets.iter().any(|t| t.action == Action::Record),
+            cfg!(windows)
+        );
+        assert!(
+            targets.last().unwrap().rect.y + targets.last().unwrap().rect.h + 4. <= HEIGHT as f32
+        );
+        for pair in targets.windows(2) {
+            assert!(pair[0].rect.y + pair[0].rect.h < pair[1].rect.y);
+        }
+        for target in targets {
+            assert_eq!(
+                home.hit(Point::new(
+                    target.rect.x + target.rect.w / 2.,
+                    target.rect.y + target.rect.h / 2.,
+                )),
+                Some(target.action)
+            );
+        }
+    }
 }

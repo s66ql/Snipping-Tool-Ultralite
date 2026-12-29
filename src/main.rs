@@ -140,6 +140,21 @@ enum UserEvent {
     /// A voice note stopped: copied to the clipboard as a file, or why not.
     #[cfg(windows)]
     VoiceNoteFinished(Result<snipping_tool_ul::recording::voice::Note, String>),
+    #[cfg(windows)]
+    VideoFinished(
+        Result<
+            (
+                std::path::PathBuf,
+                snipping_tool_ul::recording::VideoCaptureResult,
+                bool,
+            ),
+            String,
+        >,
+    ),
+    #[cfg(windows)]
+    VideoSelectionReady(
+        Result<Option<snipping_tool_ul::recording::windows_capture::RecordingTarget>, String>,
+    ),
     IntegrationReady(Result<String, String>),
     /// The weekly update check finished; Some when a newer release exists.
     UpdateChecked(Option<snipping_tool_ul::update_check::Release>),
@@ -255,9 +270,27 @@ struct App {
     _voice_hotkey_manager: Option<global_hotkey::GlobalHotKeyManager>,
     voice_hotkey_id: Option<u32>,
     registered_voice_hotkey: Option<String>,
+    #[cfg(windows)]
+    _video_hotkey_manager: Option<global_hotkey::GlobalHotKeyManager>,
+    #[cfg(windows)]
+    video_hotkey_id: Option<u32>,
+    #[cfg(windows)]
+    registered_video_hotkey: Option<String>,
     /// The voice note being recorded.
     #[cfg(windows)]
     voice: Option<snipping_tool_ul::recording::voice::VoiceRecorder>,
+    #[cfg(windows)]
+    video_control: Option<Arc<snipping_tool_ul::recording::timeline::RecordingControl>>,
+    #[cfg(windows)]
+    video_worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(windows)]
+    video_bar: Option<snipping_tool_ul::recording::bar::RecordingBar>,
+    #[cfg(windows)]
+    video_start_hint: Option<u32>,
+    #[cfg(windows)]
+    video_pending_target: Option<snipping_tool_ul::recording::windows_capture::RecordingTarget>,
+    #[cfg(windows)]
+    exit_after_video: bool,
     /// The last snip's area in desktop pixels, for the repeat shortcut.
     last_region: Option<capture::ScreenRect>,
     /// Set by the repeat shortcut and taken by the next capture.
@@ -365,7 +398,25 @@ impl App {
             voice_hotkey_id: None,
             registered_voice_hotkey: None,
             #[cfg(windows)]
+            _video_hotkey_manager: None,
+            #[cfg(windows)]
+            video_hotkey_id: None,
+            #[cfg(windows)]
+            registered_video_hotkey: None,
+            #[cfg(windows)]
             voice: None,
+            #[cfg(windows)]
+            video_control: None,
+            #[cfg(windows)]
+            video_worker: None,
+            #[cfg(windows)]
+            video_bar: None,
+            #[cfg(windows)]
+            video_start_hint: None,
+            #[cfg(windows)]
+            video_pending_target: None,
+            #[cfg(windows)]
+            exit_after_video: false,
             last_region: None,
             repeat_region: None,
             copy_press: None,
@@ -455,6 +506,10 @@ impl App {
                 .clone()
                 .unwrap_or_else(|| tr("Unavailable").into());
             home.model.repeat_hotkey = self.registered_repeat_hotkey.clone();
+            #[cfg(windows)]
+            {
+                home.model.video_recording = self.video_control.is_some();
+            }
             let _ = home.render();
             snipping_tool_ul::ui::restore_after_capture(&home.window);
             home.window.focus_window();
@@ -477,7 +532,7 @@ impl App {
         }
         match action {
             HomeAction::Quit => {
-                event_loop.exit();
+                self.request_exit(event_loop);
                 return;
             }
             HomeAction::SizeDown | HomeAction::SizeUp | HomeAction::SetSize(_) => {
@@ -555,6 +610,10 @@ impl App {
                 self.config.workflow.confirm_upload = !self.config.workflow.confirm_upload
             }
             HomeAction::Settings => self.open_settings(event_loop),
+            #[cfg(windows)]
+            HomeAction::Record => self.toggle_video_recording(event_loop),
+            #[cfg(not(windows))]
+            HomeAction::Record => {}
             HomeAction::History => self.open_history(event_loop),
             HomeAction::OpenUpdate => self.open_update_page(),
             HomeAction::Upload => self.do_upload(event_loop, false),
@@ -826,6 +885,8 @@ impl App {
         }
         self.register_repeat_hotkey();
         self.register_voice_hotkey();
+        #[cfg(windows)]
+        self.register_video_hotkey();
     }
 
     /// Follows the working capture shortcut. A clash with another app only
@@ -888,6 +949,385 @@ impl App {
         self.sync_voice_indicator();
     }
 
+    #[cfg(windows)]
+    fn register_video_hotkey(&mut self) {
+        self._video_hotkey_manager = None;
+        self.video_hotkey_id = None;
+        self.registered_video_hotkey = None;
+        let wanted = self.config.recording.video_hotkey.trim().to_string();
+        let clashes = Some(wanted.as_str()) == self.registered_hotkey.as_deref()
+            || Some(wanted.as_str()) == self.registered_repeat_hotkey.as_deref()
+            || Some(wanted.as_str()) == self.registered_voice_hotkey.as_deref();
+        if !wanted.is_empty() && !clashes {
+            match snipping_tool_ul::hotkey::register_hotkey(&wanted) {
+                Ok((manager, id)) => {
+                    self._video_hotkey_manager = Some(manager);
+                    self.video_hotkey_id = Some(id);
+                    self.registered_video_hotkey = Some(wanted);
+                }
+                Err(error) => {
+                    tracing::warn!("Screen recording shortcut {wanted} unavailable: {error}")
+                }
+            }
+        }
+        self.sync_video_indicator();
+    }
+
+    #[cfg(windows)]
+    fn is_video_hotkey(&self, id: u32) -> bool {
+        self.video_hotkey_id == Some(id)
+    }
+
+    #[cfg(windows)]
+    fn video_recording(&self) -> bool {
+        self.video_control.is_some()
+    }
+
+    #[cfg(windows)]
+    fn sync_video_indicator(&mut self) {
+        let recording = self.video_recording();
+        let hotkey = self.registered_video_hotkey.clone();
+        self.editor_ui.header.video_recording = recording;
+        if let Some(tray) = &self.tray {
+            tray.update_video(hotkey.as_deref(), recording);
+            tray.update_video_pause(
+                self.video_control
+                    .as_ref()
+                    .is_some_and(|control| control.ready() && !control.stopped()),
+                self.video_control
+                    .as_ref()
+                    .is_some_and(|control| control.paused()),
+            );
+        }
+        if let Some(home) = &mut self.launcher {
+            home.model.video_recording = recording;
+            home.window.request_redraw();
+        }
+    }
+
+    #[cfg(windows)]
+    fn toggle_video_pause(&mut self) {
+        if let Some(control) = &self.video_control {
+            if let Err(error) = snipping_tool_ul::recording::windows_capture::toggle_pause(control)
+            {
+                tracing::warn!("Could not toggle recording pause: {error}");
+            }
+        }
+        self.sync_video_indicator();
+        if let Some(bar) = &self.video_bar {
+            bar.window.request_redraw();
+        }
+    }
+
+    /// Select recording coordinates with the existing frozen-desktop picker.
+    #[cfg(windows)]
+    fn start_video_selection(&mut self) {
+        use snipping_tool_ul::recording::windows_capture::RecordingTarget;
+        if self.picker_active || self.countdown.is_some() || self.capture_at.is_some() {
+            return;
+        }
+        let flush = self.minimize_capture_windows();
+        self.about_window = None;
+        let mode = self.capture_mode;
+        self.picker_active = true;
+        let proxy = self.proxy.clone();
+        let flush = flush || snipping_tool_ul::ui::window_removed_within(Duration::from_secs(1));
+        let picker = std::thread::spawn(move || {
+            let mut ready = ReadyGuard::new(
+                proxy,
+                UserEvent::VideoSelectionReady(Err(
+                    tr("Capture stopped unexpectedly. Try again.").into()
+                )),
+            );
+            let mut frozen = None;
+            let result = (|| {
+                if flush {
+                    unsafe {
+                        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+                    }
+                }
+                if matches!(mode, CaptureMode::FullScreen) {
+                    return snipping_tool_ul::recording::windows_capture::full_screen_region()
+                        .map(|region| Some(RecordingTarget::Region(region)));
+                }
+                let candidates = if matches!(mode, CaptureMode::Window) {
+                    window_detect::enumerate_window_candidates()
+                } else {
+                    Vec::new()
+                };
+                let snapshot =
+                    frozen.insert(capture::capture_frozen_desktop().map_err(|e| e.to_string())?);
+                match mode {
+                    CaptureMode::Region => snipping_tool_ul::region_picker::select_region(snapshot)
+                        .map(|region| region.map(RecordingTarget::Region)),
+                    CaptureMode::Window => {
+                        let rects: Vec<_> =
+                            candidates.iter().map(|candidate| candidate.rect).collect();
+                        let selected =
+                            snipping_tool_ul::region_picker::select_window(snapshot, &rects)?;
+                        selected
+                            .map(|region| {
+                                window_detect::candidate_for_selection(
+                                    &candidates,
+                                    region,
+                                    snapshot.bounds(),
+                                )
+                                .map(RecordingTarget::Window)
+                                .ok_or_else(|| "Selected window is no longer available".into())
+                            })
+                            .transpose()
+                    }
+                    CaptureMode::FullScreen => unreachable!("full screen handled before snapshot"),
+                }
+            })();
+            // Recording samples the live desktop, not the frozen snapshot.
+            // Release picker resources and present their removal first.
+            snipping_tool_ul::region_picker::release_leftovers();
+            drop(frozen);
+            unsafe {
+                let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+            }
+            ready.send(UserEvent::VideoSelectionReady(result));
+        });
+        drop(picker);
+        self.launcher = None;
+        if self.is_preview && self.overlay_window.is_some() {
+            self.editor_ui.release_frame_cache();
+            self.preview_frame = None;
+            self.preview_renderer = Default::default();
+            self.editor_ui.cancel_new_capture();
+            self.editor_pointer_down = false;
+            self.editor_view.end_pan();
+            self.space_held = false;
+            self.space_panned = false;
+            self.modifiers = ModifiersState::empty();
+        } else {
+            self.close_overlay();
+        }
+    }
+
+    #[cfg(windows)]
+    fn video_hotkey_pressed(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(sw) = &mut self.settings_window {
+            if sw.editing_hotkey {
+                sw.editing_hotkey = false;
+                sw.needs_redraw = true;
+                sw.window.request_redraw();
+                return;
+            }
+        }
+        self.toggle_video_recording(event_loop);
+    }
+
+    /// Every normal exit waits for recording finalization.
+    fn request_exit(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(windows)]
+        if self.video_recording() {
+            self.exit_after_video = true;
+            self.toggle_video_recording(event_loop);
+            return;
+        }
+        event_loop.exit();
+    }
+
+    /// Start or stop a 30/60 FPS screen recording.
+    #[cfg(windows)]
+    fn toggle_video_recording(&mut self, event_loop: &ActiveEventLoop) {
+        if self.video_pending_target.is_some() {
+            self.cancel_countdown(event_loop);
+            return;
+        }
+
+        if let Some(control) = &self.video_control {
+            snipping_tool_ul::recording::windows_capture::request_stop(control, true);
+            self.sync_video_indicator();
+            if let Some(bar) = &self.video_bar {
+                bar.window.request_redraw();
+            } else {
+                let _ = Notification::new()
+                    .summary(tr("Stopping screen recording"))
+                    .body(tr("Finalizing the MP4 file..."))
+                    .timeout(3000)
+                    .show();
+            }
+            return;
+        }
+        if self.voice.is_some() {
+            let _ = Notification::new()
+                .summary(tr("Screen recording not started"))
+                .body(tr(
+                    "Stop the voice note before starting a screen recording.",
+                ))
+                .timeout(5000)
+                .show();
+            return;
+        }
+
+        self.start_video_selection();
+    }
+
+    #[cfg(windows)]
+    fn start_video_recording(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        target: snipping_tool_ul::recording::windows_capture::RecordingTarget,
+    ) {
+        use snipping_tool_ul::recording;
+        use std::sync::atomic::AtomicBool;
+        let control = Arc::new(recording::timeline::RecordingControl::new(Arc::new(
+            AtomicBool::new(false),
+        )));
+        self.video_control = Some(control.clone());
+        self.sync_video_indicator();
+        let fps = if self.config.recording.video_fps == 30 {
+            30
+        } else {
+            60
+        };
+        let sources = recording::voice::Sources {
+            microphone: self.config.recording.video_microphone,
+            pc_sound: self.config.recording.video_pc_sound,
+        };
+        self.video_bar = match recording::bar::RecordingBar::create(
+            event_loop,
+            target,
+            control.clone(),
+            sources,
+        ) {
+            Ok(bar) => Some(bar),
+            Err(error) => {
+                tracing::warn!(
+                    "Capture-excluded recording controls unavailable; use the tray: {error}"
+                );
+                None
+            }
+        };
+        let proxy = self.proxy.clone();
+        self.video_start_hint = self.video_bar.is_none().then_some(fps);
+        self.video_worker = Some(std::thread::spawn(move || {
+            let mut recovery_path = None;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Videos may be redirected to a slow drive. Keep directory
+                // creation and exclusive filename probing off the UI thread.
+                let dir = recording::recordings_dir()?;
+                std::fs::create_dir_all(&dir).map_err(|error| {
+                    format!("Cannot create recording folder {}: {error}", dir.display())
+                })?;
+                let reservation = recording::reserve_video_path(&dir)?;
+                if control.stopped() {
+                    return Err(tr("Screen recording not started").to_string());
+                }
+                let path = reservation.path().to_path_buf();
+                let partial_path = reservation.partial_path();
+                recovery_path = Some(partial_path.clone());
+                recording::windows_capture::record_target(
+                    partial_path,
+                    fps,
+                    control.clone(),
+                    target,
+                    sources,
+                )
+                .and_then(|capture_result| {
+                    reservation.publish()?;
+                    let copied = if let Some(ticket) = control.clipboard_ticket() {
+                        snipping_tool_ul::clipboard_queue::run(ticket, || {
+                            snipping_tool_ul::clipboard_image::write_files(&[path.as_path()])
+                                .map(|_| ())
+                        })
+                        .map_err(|error| {
+                            format!(
+                                "Recording saved to {} but clipboard copy failed: {error}",
+                                path.display()
+                            )
+                        })?
+                    } else {
+                        false
+                    };
+                    Ok((path.clone(), capture_result, copied))
+                })
+            }))
+            .unwrap_or_else(|_| {
+                Err(match recovery_path {
+                    Some(path) => format!(
+                        "Screen recording worker panicked; possible recovery file: {}",
+                        path.display()
+                    ),
+                    None => tr("Screen recording not started").to_string(),
+                })
+            });
+            let _ = proxy.send_event(UserEvent::VideoFinished(result));
+        }));
+    }
+
+    /// Only announce the tray fallback after the first frame was accepted.
+    #[cfg(windows)]
+    fn show_video_start_hint(&self, fps: u32) {
+        let stop_hint = self.registered_video_hotkey.as_deref().map_or_else(
+            || tr("Choose Stop screen recording in the tray or Home Options menu.").to_string(),
+            |hotkey| {
+                trf(
+                    "Press {hotkey} again to stop and copy the MP4.",
+                    &[("hotkey", &hotkey)],
+                )
+            },
+        );
+        let _ = Notification::new()
+            .summary(tr("Screen recording started"))
+            .body(&trf(
+                "{fps} FPS - {stop_hint}. Stops automatically at 1 GiB free space.",
+                &[("fps", &fps), ("stop_hint", &stop_hint)],
+            ))
+            .timeout(5000)
+            .show();
+    }
+
+    #[cfg(windows)]
+    fn video_recording_finished(
+        &mut self,
+        result: Result<
+            (
+                std::path::PathBuf,
+                snipping_tool_ul::recording::VideoCaptureResult,
+                bool,
+            ),
+            String,
+        >,
+    ) {
+        if let Some(worker) = self.video_worker.take() {
+            let _ = worker.join();
+        }
+        self.video_control = None;
+        self.video_start_hint = None;
+        self.video_bar = None;
+        self.sync_video_indicator();
+        match result {
+            Ok((path, capture_result, copied)) => {
+                let summary = if capture_result.audio_interrupted {
+                    tr("Screen recording saved after audio failed")
+                } else if capture_result.stopped_for_low_disk {
+                    tr("Screen recording stopped to protect disk space")
+                } else if capture_result.disk_check_failed {
+                    tr("Screen recording stopped because disk monitoring failed")
+                } else if copied {
+                    tr("Screen recording copied")
+                } else {
+                    tr("Screen recording saved")
+                };
+                let _ = Notification::new()
+                    .summary(summary)
+                    .body(&path.display().to_string())
+                    .timeout(7000)
+                    .show();
+            }
+            Err(error) => {
+                let _ = Notification::new()
+                    .summary(tr("Screen recording failed"))
+                    .body(&error)
+                    .timeout(8000)
+                    .show();
+            }
+        }
+    }
     fn is_voice_hotkey(&self, id: u32) -> bool {
         self.voice_hotkey_id == Some(id)
     }
@@ -913,6 +1353,14 @@ impl App {
     #[cfg(windows)]
     fn toggle_voice_note(&mut self) {
         use snipping_tool_ul::recording::{self, voice};
+        if self.video_recording() || self.video_pending_target.is_some() || self.picker_active {
+            let _ = Notification::new()
+                .summary(tr("Voice note not started"))
+                .body(tr("Stop the screen recording first."))
+                .timeout(5000)
+                .show();
+            return;
+        }
         if let Some(recorder) = self.voice.take() {
             self.sync_voice_indicator();
             let proxy = self.proxy.clone();
@@ -1078,6 +1526,10 @@ impl App {
 
     /// Cancel a delayed capture and bring back the canvas it hid, keeping the image.
     fn cancel_countdown(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(windows)]
+        {
+            self.video_pending_target = None;
+        }
         self.countdown = None;
         self.capture_at = None;
         if std::mem::take(&mut self.restore_home_on_cancel) {
@@ -1138,6 +1590,10 @@ impl App {
     /// `flush`: UL changed the screen just before this call (a menu, a
     /// countdown or a hidden window), so let DWM present that first.
     fn start_capture(&mut self, _event_loop: &ActiveEventLoop, flush: bool) {
+        #[cfg(windows)]
+        if self.video_pending_target.is_some() {
+            return;
+        }
         if self.picker_active {
             return;
         }
@@ -1414,6 +1870,10 @@ impl App {
                 // misses. Re-rasterizing them cost every snip's first frame.
                 let icons = std::mem::take(&mut self.editor_ui.header.icons);
                 self.editor_ui = snipping_tool_ul::editor_ui::EditorUi::new(&self.config);
+                #[cfg(windows)]
+                {
+                    self.editor_ui.header.video_recording = self.video_control.is_some();
+                }
                 self.editor_ui.header.icons = icons;
                 self.editor_ui.header.mode = self.capture_mode;
                 self.editor_ui.header.delay = self.delay_seconds;
@@ -1533,8 +1993,14 @@ impl App {
             self.needs_redraw = true;
             self.editor_ui.sync_preferences(&self.config);
             snipping_tool_ul::theme::set_mode(self.config.theme_mode());
-            if self.config.hotkey.capture != old_binding && !self.cli_only {
-                self.register_hotkey_with_fallback(true);
+            if !self.cli_only {
+                if self.config.hotkey.capture != old_binding {
+                    self.register_hotkey_with_fallback(true);
+                } else {
+                    self.register_voice_hotkey();
+                    #[cfg(windows)]
+                    self.register_video_hotkey();
+                }
             }
         } else {
             // Discard any live theme preview from the Settings toggle.
@@ -2270,7 +2736,7 @@ impl App {
         // `capture` from the command line has no tray: once the overlay is gone
         // and no pin exists, nothing else can end the process.
         if self.cli_only && self.pinned_windows.is_empty() {
-            event_loop.exit();
+            self.request_exit(event_loop);
         }
     }
 
@@ -2301,6 +2767,12 @@ impl App {
                     self.trigger_capture(event_loop);
                 } else if tray.voice_id.as_ref() == Some(&event.id) {
                     self.toggle_voice_note();
+                } else if tray.video_id.as_ref() == Some(&event.id) {
+                    #[cfg(windows)]
+                    self.toggle_video_recording(event_loop);
+                } else if tray.video_pause_id.as_ref() == Some(&event.id) {
+                    #[cfg(windows)]
+                    self.toggle_video_pause();
                 } else if event.id == tray.repeat_id {
                     // The tray menu was just on screen; let it disappear first.
                     self.trigger_repeat_capture(event_loop, true);
@@ -2354,7 +2826,7 @@ impl App {
                     self.open_history(event_loop);
                 } else if event.id == tray.quit_id {
                     tracing::info!("Quit requested");
-                    event_loop.exit();
+                    self.request_exit(event_loop);
                 } else if event.id == tray.settings_id {
                     tracing::info!("Settings menu item clicked");
                     self.open_settings(event_loop);
@@ -2730,6 +3202,18 @@ impl ApplicationHandler<UserEvent> for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         snipping_tool_ul::drag_out::remove_own_files();
         let deadline = Instant::now() + Duration::from_secs(15);
+        // Guard exits initiated outside the normal event handlers as well.
+        #[cfg(windows)]
+        {
+            if let Some(control) = &self.video_control {
+                snipping_tool_ul::recording::windows_capture::request_stop(control, false);
+            }
+            if let Some(worker) = self.video_worker.take() {
+                if !snipping_tool_ul::background::join_worker_until(worker, deadline) {
+                    tracing::warn!("Exiting with recording finalization still pending");
+                }
+            }
+        }
         snipping_tool_ul::ocr::cancel_pending();
         if let Some(worker) = self.ocr_worker.take() {
             if !snipping_tool_ul::background::join_worker_until(worker, deadline) {
@@ -2869,7 +3353,7 @@ impl ApplicationHandler<UserEvent> for App {
                     {
                         self.close_overlay();
                         if self.cli_only {
-                            event_loop.exit();
+                            self.request_exit(event_loop);
                         }
                     }
                 }
@@ -2932,6 +3416,13 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Menu(event) => self.pending_menu.push(event),
             UserEvent::Tray(event) => self.pending_tray.push(event),
             UserEvent::Hotkey(event) => {
+                #[cfg(windows)]
+                if event.state == global_hotkey::HotKeyState::Pressed
+                    && self.is_video_hotkey(event.id)
+                {
+                    self.video_hotkey_pressed(event_loop);
+                    return;
+                }
                 if event.state == global_hotkey::HotKeyState::Pressed
                     && self.is_voice_hotkey(event.id)
                 {
@@ -2977,6 +3468,49 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::ShowHome => self.show_home(event_loop),
             #[cfg(windows)]
             UserEvent::VoiceNoteFinished(result) => self.voice_note_finished(result),
+            #[cfg(windows)]
+            UserEvent::VideoSelectionReady(result) => {
+                self.picker_active = false;
+                match result {
+                    Ok(Some(target)) => {
+                        if self.delay_seconds > 0 {
+                            self.countdown = Countdown::start(event_loop, self.delay_seconds);
+                            if self.countdown.is_some() {
+                                self.video_pending_target = Some(target);
+                            } else {
+                                let _ = Notification::new()
+                                    .summary(tr("Screen recording not started"))
+                                    .body(tr("Capture stopped unexpectedly. Try again."))
+                                    .timeout(6000)
+                                    .show();
+                                self.cancel_countdown(event_loop);
+                            }
+                        } else {
+                            self.start_video_recording(event_loop, target);
+                        }
+                    }
+                    Ok(None) => {
+                        self.cancel_countdown(event_loop);
+                    }
+                    Err(error) => {
+                        let _ = Notification::new()
+                            .summary(tr("Screen recording not started"))
+                            .body(&error)
+                            .timeout(6000)
+                            .show();
+                        self.cancel_countdown(event_loop);
+                    }
+                }
+            }
+            #[cfg(windows)]
+            UserEvent::VideoFinished(result) => {
+                self.video_recording_finished(result);
+                if self.exit_after_video {
+                    self.request_exit(event_loop);
+                } else if std::mem::take(&mut self.restore_home_on_cancel) {
+                    self.restore_capture_canvas(event_loop);
+                }
+            }
             UserEvent::Status {
                 revision,
                 message,
@@ -3042,7 +3576,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 });
                             }
                             if self.cli_only {
-                                event_loop.exit();
+                                self.request_exit(event_loop);
                             }
                             return;
                         }
@@ -3058,13 +3592,13 @@ impl ApplicationHandler<UserEvent> for App {
                                 .body(&trf("Preview failed: {error}", &[("error", &error)]))
                                 .show();
                             if self.cli_only {
-                                event_loop.exit();
+                                self.request_exit(event_loop);
                             }
                         }
                     }
                     Ok(None) => {
                         if self.cli_only {
-                            event_loop.exit();
+                            self.request_exit(event_loop);
                         } else if restore_home {
                             self.restore_capture_canvas(event_loop);
                         }
@@ -3076,7 +3610,7 @@ impl ApplicationHandler<UserEvent> for App {
                             .body(&trf("Capture failed: {error}", &[("error", &error)]))
                             .show();
                         if self.cli_only {
-                            event_loop.exit();
+                            self.request_exit(event_loop);
                         } else if restore_home {
                             self.restore_capture_canvas(event_loop);
                         }
@@ -3135,6 +3669,20 @@ impl ApplicationHandler<UserEvent> for App {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        #[cfg(windows)]
+        if let Some(bar) = self
+            .video_bar
+            .as_mut()
+            .filter(|bar| bar.window.id() == _window_id)
+        {
+            use snipping_tool_ul::recording::bar::Action;
+            match bar.event(&event) {
+                Action::TogglePause => self.toggle_video_pause(),
+                Action::Stop => self.toggle_video_recording(_event_loop),
+                Action::None => {}
+            }
+            return;
+        }
         // Do not close a legacy overlay after subsequent user interaction.
         let interaction = match &event {
             WindowEvent::MouseInput { state, .. } => *state == ElementState::Pressed,
@@ -3227,7 +3775,7 @@ impl ApplicationHandler<UserEvent> for App {
             match event {
                 WindowEvent::CloseRequested => {
                     if self.config.general.quit_on_close {
-                        _event_loop.exit();
+                        self.request_exit(_event_loop);
                     }
                     self.launcher = None;
                     snipping_tool_ul::ui::note_window_removed();
@@ -3354,7 +3902,7 @@ impl ApplicationHandler<UserEvent> for App {
                     && self.pinned_windows.is_empty()
                     && matches!(self.state, AppState::Idle)
                 {
-                    _event_loop.exit();
+                    self.request_exit(_event_loop);
                 }
             }
             return;
@@ -4125,7 +4673,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CloseRequested => {
                 self.close_overlay();
                 if self.cli_only || self.config.general.quit_on_close {
-                    _event_loop.exit();
+                    self.request_exit(_event_loop);
                 }
                 return;
             }
@@ -4314,7 +4862,7 @@ impl ApplicationHandler<UserEvent> for App {
                         } else {
                             self.close_overlay();
                             if self.cli_only {
-                                _event_loop.exit();
+                                self.request_exit(_event_loop);
                             }
                             return;
                         }
@@ -5082,6 +5630,12 @@ impl ApplicationHandler<UserEvent> for App {
 
         // Drain ALL pending hotkey events, not just one per wakeup
         while let Ok(event) = global_hotkey::GlobalHotKeyEvent::receiver().try_recv() {
+            #[cfg(windows)]
+            if event.state == global_hotkey::HotKeyState::Pressed && self.is_video_hotkey(event.id)
+            {
+                self.video_hotkey_pressed(event_loop);
+                continue;
+            }
             if event.state == global_hotkey::HotKeyState::Pressed && self.is_voice_hotkey(event.id)
             {
                 self.toggle_voice_note();
@@ -5127,6 +5681,13 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(capture_time) = self.capture_at {
             if Instant::now() >= capture_time {
                 self.capture_at = None;
+                #[cfg(windows)]
+                if let Some(target) = self.video_pending_target.take() {
+                    self.start_video_recording(event_loop, target);
+                } else {
+                    self.trigger_capture(event_loop);
+                }
+                #[cfg(not(windows))]
                 self.trigger_capture(event_loop);
             } else {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(capture_time));
@@ -5171,12 +5732,40 @@ impl ApplicationHandler<UserEvent> for App {
 
         // Pick the earliest deadline once. An idle branch must never erase a timer.
         let now = Instant::now();
+        #[cfg(windows)]
+        let recording_wake = {
+            if let Some(bar) = &mut self.video_bar {
+                bar.tick(now);
+            }
+            if let Some(control) = &self.video_control {
+                let active = control.ready() && !control.stopped();
+                if let Some(tray) = &self.tray {
+                    tray.update_video_pause(active, control.paused());
+                }
+                if active {
+                    if let Some(fps) = self.video_start_hint.take() {
+                        self.show_video_start_hint(fps);
+                    }
+                }
+            }
+            self.video_bar
+                .as_ref()
+                .map(|bar| bar.next_tick())
+                .or_else(|| {
+                    self.video_control
+                        .is_some()
+                        .then_some(now + Duration::from_millis(250))
+                })
+        };
+        #[cfg(not(windows))]
+        let recording_wake = None;
         let toast = if let AppState::Capturing(ref o) = self.state {
             o.toast_until.filter(|t| *t > now)
         } else {
             None
         };
         let deadline = snipping_tool_ul::scheduling::next_wake([
+            recording_wake,
             self.countdown.as_ref().map(|cd| cd.next_tick()),
             self.capture_at,
             toast,
@@ -5212,6 +5801,8 @@ impl App {
             && self.overlay_window.is_none()
             && !self.picker_active
             && self.capture_at.is_none();
+        #[cfg(windows)]
+        let idle = idle && self.video_control.is_none();
         if !idle {
             self.idle_trimmed = false;
             return;
